@@ -7,149 +7,179 @@
 
 import Foundation
 
-
-// Replace the three model strings with these:
-enum GeminiModel: String {
-    case flashLite = "gemini-3.1-flash-lite-preview"
-//    case flash     = "gemini-2.5-flash"        // your working model — stays as default
+// 3 Gemini models supported in Jarvis
+enum GeminiModel: String, CaseIterable {
     case pro       = "gemini-3.5-flash"
+    case flash     = "gemini-2.5-flash"
+    case flashLite = "gemini-3.1-flash-lite-preview"
+}
+
+/// One function call requested by Gemini.
+struct GeminiFunctionCall {
+    let name: String
+    let args: [String: Any]
+}
+
+/// A parsed Gemini turn.
+///
+/// `rawContent` is the model's `content` object exactly as returned. It MUST be sent back
+/// unchanged in the next request when a function call is involved: Gemini 2.5+/3.x attach a
+/// `thoughtSignature` to function-call parts, and the API rejects follow-up requests with
+/// "Function call is missing a thought_signature" if the part is rebuilt by hand.
+struct GeminiTurn {
+    let text: String
+    let functionCalls: [GeminiFunctionCall]
+    let rawContent: [String: Any]
 }
 
 class GeminiService {
     private let apiKey: String
     private let base = "https://generativelanguage.googleapis.com/v1beta/models"
+    private let session: URLSession
 
-    // Rate limit tracking per model
-    private var requestTimestamps: [GeminiModel: [Date]] = [
-        .flashLite: [], /*.flash: [],*/ .pro: []
-    ]
-    private let rpmLimits: [GeminiModel: Int] = [
-        .flashLite: 15, /*.flash: 10, */.pro: 5
-    ]
+    // Local rate-limit tracking per model (free-tier RPM guard)
+    private var requestTimestamps: [GeminiModel: [Date]] = [:]
+    private let rpmLimits: [GeminiModel: Int] = [.pro: 10, .flash: 10, .flashLite: 15]
 
-    init(apiKey: String) { self.apiKey = apiKey }
-
-    // MARK: - Model Selection
-
-    static func selectModel(for input: String) -> GeminiModel {
-        let q = input.lowercased()
-
-        // Pro: complex reasoning, math, deep analysis
-        let proKeywords = [
-            "explain", "analyze", "compare", "difference", "why does",
-            "how does", "calculate", "solve", "reason", "think through",
-            "step by step", "pros and cons", "summarize"
-        ]
-
-        // Flash: normal conversational queries, weather, tools
-        let flashKeywords = [
-            "weather", "reminder", "what is", "who is", "when",
-            "where", "tell me", "give me", "show me", "find"
-        ]
-
-        // Flash-Lite: short commands, app control, music, quick facts
-        let liteKeywords = [
-            "open", "play", "stop", "pause", "close", "set",
-            "turn on", "turn off", "volume", "hi", "hello", "thanks"
-        ]
-
-        if proKeywords.contains(where: q.contains)  { return .pro       }
-        if liteKeywords.contains(where: q.contains) { return .flashLite }
-//        if flashKeywords.contains(where: q.contains){ return .flash     }
-
-        return .flashLite// default
+    init(apiKey: String) {
+        self.apiKey = apiKey
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest  = 20   // a voice assistant must never hang for a minute
+        config.timeoutIntervalForResource = 40
+        session = URLSession(configuration: config)
     }
 
     // MARK: - Rate Limit Check
 
-    private func isRateLimited(_ model: GeminiModel) -> Bool {
-        let now = Date()
-        let windowStart = now.addingTimeInterval(-60)
-        let recentRequests = (requestTimestamps[model] ?? [])
-            .filter { $0 > windowStart }
-        requestTimestamps[model] = recentRequests
-        return recentRequests.count >= (rpmLimits[model] ?? 5)
+    func isRateLimited(_ model: GeminiModel) -> Bool {
+        let windowStart = Date().addingTimeInterval(-60)
+        let recent = (requestTimestamps[model] ?? []).filter { $0 > windowStart }
+        requestTimestamps[model] = recent
+        return recent.count >= (rpmLimits[model] ?? 10)
     }
 
     private func recordRequest(_ model: GeminiModel) {
-        requestTimestamps[model]?.append(Date())
+        requestTimestamps[model, default: []].append(Date())
     }
 
-    // Pick best available model, fall back if rate limited
-    private func availableModel(preferred: GeminiModel) -> GeminiModel {
-        let fallbackChain: [GeminiModel: [GeminiModel]] = [
-            .pro:       [.pro, /*.flash,*/ .flashLite],
-//            .flash:     [.flash, .flashLite, .pro],
-            .flashLite: [.flashLite, /*.flash,*/ .pro]
-        ]
-        for model in fallbackChain[preferred] ?? [preferred] {
-            if !isRateLimited(model) {
-                if model != preferred {
-                    print("⚠️ \(preferred.rawValue) rate limited, falling back to \(model.rawValue)")
-                }
-                return model
-            }
+    // MARK: - Generate
+
+    /// Sends one generateContent request and returns the parsed turn.
+    func generate(
+        contents: [[String: Any]],
+        system: String? = nil,
+        tools: [[String: Any]] = [],
+        model: GeminiModel
+    ) async throws -> GeminiTurn {
+        guard !apiKey.isEmpty, !apiKey.hasPrefix("YOUR_") else {
+            throw AIQuotaError.invalidKey(model: model.rawValue, message: "Gemini API key is not configured in Config.swift")
         }
-        print("⚠️ All models rate limited, using Flash-Lite anyway")
-        return .flashLite
-    }
-
-    // MARK: - Chat
-
-    func chat(messages: [[String: Any]], tools: [[String: Any]] = [], preferredModel: GeminiModel = .flashLite) async throws -> [String: Any] {
-        let model = availableModel(preferred: preferredModel)
+        if isRateLimited(model) {
+            throw AIQuotaError.rateLimited(model: model.rawValue, message: "Local RPM limit reached")
+        }
         recordRequest(model)
+        print("🧠 [Gemini] → \(model.rawValue)")
 
-        print("🧠 Using \(model.rawValue)")
+        guard let url = URL(string: "\(base)/\(model.rawValue):generateContent") else {
+            throw URLError(.badURL)
+        }
 
-        let url = URL(string: "\(base)/\(model.rawValue):generateContent?key=\(apiKey)")!
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // Key in a header, not the URL, so it never ends up in logs or crash reports.
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
-        var body: [String: Any] = ["contents": messages]
+        var body: [String: Any] = ["contents": contents]
+        if let system, !system.isEmpty {
+            body["systemInstruction"] = ["parts": [["text": system]]]
+        }
         if !tools.isEmpty {
             body["tools"] = [["function_declarations": tools]]
         }
-
+        // Voice needs fast answers: keep thinking light. (3.x uses thinkingLevel, 2.5 uses thinkingBudget.)
+        let thinking: [String: Any] = model.rawValue.hasPrefix("gemini-2.5")
+            ? ["thinkingBudget": 512]
+            : ["thinkingLevel": "low"]
+        body["generationConfig"] = ["thinkingConfig": thinking]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, _) = try await URLSession.shared.data(for: req)
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw URLError(.badServerResponse)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch let error as URLError where error.code == .timedOut {
+            throw AIQuotaError.apiError(model: model.rawValue, statusCode: 504, message: "Request timed out")
         }
 
-        // Handle rate limit error from API — retry with next model
-        if let error = json["error"] as? [String: Any],
-           let code = error["code"] as? Int, code == 429 {
-            print("🔴 429 from \(model.rawValue), retrying with Flash-Lite...")
-            return try await chat(messages: messages, tools: tools, preferredModel: .flashLite)
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+
+        if let error = json?["error"] as? [String: Any] ?? (statusCode >= 400 ? [:] : nil) {
+            let code   = error["code"] as? Int ?? statusCode
+            let msg    = error["message"] as? String ?? "HTTP \(statusCode)"
+            let status = error["status"] as? String ?? ""
+            print("🔴 [Gemini] \(model.rawValue) HTTP \(code) \(status): \(msg)")
+
+            if code == 429 || status == "RESOURCE_EXHAUSTED" || AIQuotaError.isQuotaMessage(msg) {
+                throw AIQuotaError.quotaExhausted(model: model.rawValue, message: msg)
+            }
+            if code == 401 || code == 403 || status == "PERMISSION_DENIED" || status == "UNAUTHENTICATED" {
+                throw AIQuotaError.invalidKey(model: model.rawValue, message: msg)
+            }
+            throw AIQuotaError.apiError(model: model.rawValue, statusCode: code, message: msg)
         }
 
-        return json
+        guard let json else { throw AIQuotaError.noResponse(model: model.rawValue) }
+        return try parse(json, model: model)
     }
 
     // MARK: - Parse
 
-    enum GeminiResult {
-        case text(String)
-        case toolCall(String, [String: Any])
-    }
-
-    func parse(_ json: [String: Any]) -> GeminiResult {
-        guard let candidates = json["candidates"] as? [[String: Any]],
-              let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]],
-              let part = parts.first else {
-            return .text("No response")
+    private func parse(_ json: [String: Any], model: GeminiModel) throws -> GeminiTurn {
+        // Prompt blocked by safety filters
+        if let feedback = json["promptFeedback"] as? [String: Any],
+           let reason = feedback["blockReason"] as? String {
+            return GeminiTurn(
+                text: "Sorry, I can't help with that one.",
+                functionCalls: [],
+                rawContent: ["role": "model", "parts": [["text": "(blocked: \(reason))"]]]
+            )
         }
 
-        if let fnCall = part["functionCall"] as? [String: Any],
-           let name = fnCall["name"] as? String,
-           let args = fnCall["args"] as? [String: Any] {
-            return .toolCall(name, args)
+        guard let candidate = (json["candidates"] as? [[String: Any]])?.first else {
+            throw AIQuotaError.noResponse(model: model.rawValue)
         }
 
-        return .text(part["text"] as? String ?? "No response")
+        let content = candidate["content"] as? [String: Any] ?? [:]
+        let parts   = content["parts"] as? [[String: Any]] ?? []
+
+        // Collect EVERY part (thinking models may return several text parts and/or parallel calls).
+        // Skip internal "thought" parts.
+        let text = parts
+            .filter { ($0["thought"] as? Bool) != true }
+            .compactMap { $0["text"] as? String }
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let calls = parts.compactMap { part -> GeminiFunctionCall? in
+            guard let fc = part["functionCall"] as? [String: Any],
+                  let name = fc["name"] as? String else { return nil }
+            return GeminiFunctionCall(name: name, args: fc["args"] as? [String: Any] ?? [:])
+        }
+
+        if text.isEmpty && calls.isEmpty {
+            let reason = candidate["finishReason"] as? String ?? "unknown"
+            print("⚠️ [Gemini] Empty response, finishReason=\(reason)")
+            if reason == "SAFETY" || reason == "PROHIBITED_CONTENT" {
+                return GeminiTurn(text: "Sorry, I can't help with that one.", functionCalls: [],
+                                  rawContent: ["role": "model", "parts": [["text": "(blocked)"]]])
+            }
+            throw AIQuotaError.noResponse(model: model.rawValue)
+        }
+
+        var raw = content
+        raw["role"] = "model"
+        return GeminiTurn(text: text, functionCalls: calls, rawContent: raw)
     }
 }

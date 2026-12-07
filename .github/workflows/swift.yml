@@ -22,6 +22,12 @@ jobs:
             static let spotifySecret      = ""
             static let googleClientID     = ""
             static let googleClientSecret = ""
+            static let newsAPIKey         = ""
+            static let geminiModelPro     = "gemini-3.5-flash"
+            static let geminiModelFlash   = "gemini-2.5-flash"
+            static let geminiModelLite    = "gemini-3.1-flash-lite-preview"
+            static let claudeModel1       = "claude-sonnet-5-5"
+            static let claudeModel2       = "claude-opus-5-5"
         }
         EOF
 

@@ -2,68 +2,116 @@
 //  SpeechRecognizer.swift
 //  Jarvis
 //
+//  Voice pipeline as an explicit state machine:
+//
+//      idle ──▶ wakeWord ──("Jarvis")──▶ recording ──(silence)──▶ transcribing ──▶ busy
+//        ▲                                    ▲                                    │
+//        └──────────── finishInteraction() ───┴───── (agent done speaking) ◀───────┘
+//
+//  The wake word can ONLY (re)start from `idle`. While Jarvis is transcribing, thinking or
+//  speaking the state is `busy`, so the mic cannot pick up a second "Jarvis" (or Jarvis's own
+//  voice) and fire an overlapping request. Callbacks from cancelled recognition tasks are
+//  ignored via a generation counter — previously a cancelled task's error callback restarted
+//  wake-word detection 0.5 s later, in the middle of processing.
+//
 
 import Speech
 import AVFoundation
 
-class SpeechRecognizer: ObservableObject {
-    @Published var isListening = false
+enum VoiceState: Equatable {
+    case idle          // nothing running (transient)
+    case wakeWord      // passively waiting for "Jarvis"
+    case recording     // capturing the user's command
+    case transcribing  // sending audio for transcription
+    case busy          // agent is thinking / speaking — mic is closed
+}
 
-    // Wake word still uses SFSpeechRecognizer (works fine for "Jarvis")
+@MainActor
+final class SpeechRecognizer: ObservableObject {
+    @Published private(set) var state: VoiceState = .idle
+    @Published private(set) var permissionProblem: String?
+    /// User toggle. Off = Jarvis only listens when the mic button / ⌘⇧J is used.
+    @Published var wakeWordEnabled = UserDefaults.standard.object(forKey: "wakeWordEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(wakeWordEnabled, forKey: "wakeWordEnabled")
+            if wakeWordEnabled { startWakeWordDetection() } else { stopWakeWordDetection() }
+        }
+    }
+
+    var isListening:    Bool { state == .recording }
+    var isTranscribing: Bool { state == .transcribing }
+
+    // Wake word — on-device SFSpeechRecognizer
     private let recognizer  = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-    private var audioEngine = AVAudioEngine()
+    private let audioEngine = AVAudioEngine()
     private var wakeRequest: SFSpeechAudioBufferRecognitionRequest?
     private var wakeTask:    SFSpeechRecognitionTask?
-    private var isDetectingWakeWord = false
+    private var wakeGeneration = 0
+    private var speechAuthorized = false
 
-    // Command recording — AVAudioRecorder → Whisper
-    private var audioRecorder:  AVAudioRecorder?
-    private var recordingURL:   URL?
-    private var silenceTimer:   Timer?
-    private var lastAudioLevel: Float = -160
-    private var silenceCount    = 0
-    private var levelTimer:     Timer?
+    // Command recording — AVAudioRecorder → Gemini transcription
+    private var audioRecorder: AVAudioRecorder?
+    private var recordingURL:  URL?
+    private var levelTask:     Task<Void, Never>?
+    private var recordingSession = 0
 
-    private let whisper = WhisperService()
+    private let transcriber = WhisperService()
 
-    var onResult:   ((String) -> Void)?
-    var onWakeWord: (() -> Void)?
+    var onResult:             ((String) -> Void)?
+    var onWakeWord:           (() -> Void)?
+    var onWillStartListening: (() -> Void)?   // pause music / interrupt Jarvis
+    var onDidStopListening:   (() -> Void)?   // resume music if nothing follows
+    var onNothingHeard:       (() -> Void)?
 
     init() { requestPermissions() }
 
     // MARK: - Permissions
 
     private func requestPermissions() {
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            guard status == .authorized else { print("❌ Speech not authorized"); return }
-            DispatchQueue.main.async { self?.startWakeWordDetection() }
+        SFSpeechRecognizer.requestAuthorization { status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.speechAuthorized = (status == .authorized)
+                if self.speechAuthorized {
+                    self.startWakeWordDetection()
+                } else {
+                    self.permissionProblem = "Speech recognition is off. Enable it in System Settings → Privacy & Security → Speech Recognition, or type your request."
+                }
+            }
         }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
-            print(granted ? "🎙 Mic granted" : "❌ Mic denied")
+            Task { @MainActor [weak self] in
+                if !granted {
+                    self?.permissionProblem = "Microphone access is off. Enable it in System Settings → Privacy & Security → Microphone, or type your request."
+                }
+            }
         }
     }
 
-    // MARK: - Wake Word (SFSpeechRecognizer is fine for English "Jarvis")
+    // MARK: - Wake Word
 
     func startWakeWordDetection() {
-        guard !isListening, !isDetectingWakeWord else { return }
-        guard recognizer?.isAvailable == true else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.startWakeWordDetection()
-            }
+        guard state == .idle, wakeWordEnabled, speechAuthorized else { return }
+        guard let recognizer, recognizer.isAvailable else {
+            scheduleWakeWordRestart(after: 3)
             return
         }
 
-        isDetectingWakeWord = true
         teardownAudio()
+        wakeGeneration += 1
+        let generation = wakeGeneration
 
-        wakeRequest = SFSpeechAudioBufferRecognitionRequest()
-        wakeRequest?.shouldReportPartialResults = true
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        if recognizer.supportsOnDeviceRecognition {
+            // Private (audio never leaves the Mac) and no 1-minute server limit.
+            request.requiresOnDeviceRecognition = true
+        }
+        wakeRequest = request
 
-        let node   = audioEngine.inputNode
-        let format = node.outputFormat(forBus: 0)
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in
-            self?.wakeRequest?.append(buf)
+        let node = audioEngine.inputNode
+        node.installTap(onBus: 0, bufferSize: 1024, format: node.outputFormat(forBus: 0)) { buffer, _ in
+            request.append(buffer)
         }
 
         do {
@@ -71,164 +119,200 @@ class SpeechRecognizer: ObservableObject {
             try audioEngine.start()
         } catch {
             print("❌ Wake engine failed: \(error)")
-            isDetectingWakeWord = false
-            scheduleWakeWordRestart()
+            teardownAudio()
+            scheduleWakeWordRestart(after: 2)
             return
         }
 
+        state = .wakeWord
         print("👂 Waiting for 'Jarvis'...")
 
-        wakeTask = recognizer?.recognitionTask(with: wakeRequest!) { [weak self] result, error in
-            guard let self else { return }
+        wakeTask = recognizer.recognitionTask(with: request) { result, error in
+            let heard  = result?.bestTranscription.formattedString.lowercased() ?? ""
+            let ended  = result?.isFinal == true || error != nil
+            Task { @MainActor [weak self] in
+                // Ignore callbacks from a task we already cancelled or replaced.
+                guard let self, generation == self.wakeGeneration, self.state == .wakeWord else { return }
 
-            if let text = result?.bestTranscription.formattedString.lowercased(),
-               text.contains("jarvis") {
-                print("🟢 Wake word detected!")
-                DispatchQueue.main.async {
-                    self.isDetectingWakeWord = false
+                if heard.contains("jarvis") {
+                    print("🟢 Wake word detected")
                     self.stopWakeWordDetection()
+                    self.state = .busy              // hold the mic closed during the short delay
                     self.onWakeWord?()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        self.startListening()
-                    }
-                }
-                return
-            }
-
-            if result?.isFinal == true || error != nil {
-                if let error { print("⚠️ Wake ended: \(error.localizedDescription)") }
-                DispatchQueue.main.async {
-                    self.isDetectingWakeWord = false
-                    self.scheduleWakeWordRestart()
+                    try? await Task.sleep(for: .milliseconds(400))
+                    if self.state == .busy { self.startListening() }
+                } else if ended {
+                    // Recognizer timed out naturally — restart quietly.
+                    self.stopWakeWordDetection()
+                    self.scheduleWakeWordRestart(after: 0.3)
                 }
             }
         }
     }
 
-    private func scheduleWakeWordRestart() {
-        guard !isListening else { return }
-        print("🔄 Restarting wake word...")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.startWakeWordDetection()
+    private func scheduleWakeWordRestart(after seconds: Double) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            self?.startWakeWordDetection()   // no-op unless still idle
         }
     }
 
-    func stopWakeWordDetectionPublic() { stopWakeWordDetection() }
-
-    private func stopWakeWordDetection() {
+    func stopWakeWordDetection() {
+        wakeGeneration += 1                 // invalidate in-flight callbacks
         wakeTask?.cancel()
         wakeTask = nil
         wakeRequest?.endAudio()
         wakeRequest = nil
         teardownAudio()
-        isDetectingWakeWord = false
+        if state == .wakeWord { state = .idle }
     }
 
-    // MARK: - Command Recording → Whisper
+    // MARK: - Agent coordination
+
+    /// Close the mic while Jarvis handles a request (e.g. typed input).
+    func beginBusy() {
+        guard state != .recording, state != .transcribing else { return }
+        stopWakeWordDetection()
+        state = .busy
+    }
+
+    /// Jarvis has finished answering — go back to waiting for the wake word.
+    func finishInteraction() {
+        guard state == .busy || state == .idle else { return }   // user already started a new command
+        state = .idle
+        scheduleWakeWordRestart(after: 0.6)  // let the speaker's tail die out so we don't hear ourselves
+    }
+
+    // MARK: - Command Recording
+
+    /// Mic button / hotkey: start if idle, finish early if already recording.
+    func toggleListening() {
+        switch state {
+        case .recording:    finishListening()
+        case .transcribing: break
+        default:            startListening()
+        }
+    }
 
     func startListening() {
-        guard !isListening else { return }
-        teardownAudio()
+        guard state != .recording, state != .transcribing else { return }
+        stopWakeWordDetection()
+        onWillStartListening?()
 
-        // Save to temp file
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jarvis_cmd_\(Date().timeIntervalSince1970).m4a")
+            .appendingPathComponent("jarvis_cmd_\(UUID().uuidString).m4a")
         recordingURL = url
 
         let settings: [String: Any] = [
-            AVFormatIDKey:         Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey:       16000,   // Whisper prefers 16kHz
-            AVNumberOfChannelsKey: 1,
+            AVFormatIDKey:            Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey:          16000,
+            AVNumberOfChannelsKey:    1,
             AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
         ]
 
         do {
-            audioRecorder = try AVAudioRecorder(url: url, settings: settings)
-            audioRecorder?.isMeteringEnabled = true
-            audioRecorder?.record()
-            isListening = true
-            print("🎙 Recording for Whisper...")
+            let recorder = try AVAudioRecorder(url: url, settings: settings)
+            recorder.isMeteringEnabled = true
+            guard recorder.record() else { throw NSError(domain: "Jarvis", code: 1) }
+            audioRecorder = recorder
         } catch {
             print("❌ Recorder failed: \(error)")
+            state = .idle
+            onDidStopListening?()
             startWakeWordDetection()
             return
         }
 
-        // Silence detection via audio levels
-        silenceCount = 0
-        startSilenceDetection()
-
-        // Hard timeout — 10s max recording
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
-            guard let self, self.isListening else { return }
-            print("⏱ Max recording time reached")
-            self.stopListeningAndTranscribe()
-        }
+        state = .recording
+        recordingSession += 1
+        let session = recordingSession
+        print("🎙 Recording command...")
+        monitorSilence(session: session)
     }
 
-    private var hasSpeechStarted = false  // ← add to class properties
+    /// Ends recording at silence (after speech), or after 4 s of no speech, or 12 s max.
+    private func monitorSilence(session: Int) {
+        levelTask?.cancel()
+        levelTask = Task { @MainActor [weak self] in
+            var speechStarted = false
+            var silentTicks = 0
+            var ticks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, self.state == .recording, session == self.recordingSession,
+                      let recorder = self.audioRecorder else { return }
+                ticks += 1
+                recorder.updateMeters()
+                let level = recorder.averagePower(forChannel: 0)
 
-    private func startSilenceDetection() {
-        hasSpeechStarted = false
-        silenceCount = 0
-
-        levelTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            guard let self, let recorder = self.audioRecorder else { return }
-            recorder.updateMeters()
-            let level = recorder.averagePower(forChannel: 0)
-
-            if level > -35 {
-                // Speech detected
-                if !self.hasSpeechStarted {
-                    print("🗣 Speech started (level: \(level) dB)")
-                    self.hasSpeechStarted = true
+                if level > -35 {
+                    speechStarted = true
+                    silentTicks = 0
+                } else {
+                    silentTicks += 1
                 }
-                self.silenceCount = 0
-            } else if self.hasSpeechStarted {
-                // Only count silence AFTER speech has started
-                self.silenceCount += 1
-                if self.silenceCount >= 15 {
-                    print("⏱ Silence after speech, finalizing...")
-                    DispatchQueue.main.async { self.stopListeningAndTranscribe() }
+
+                let endAfterSpeech = speechStarted && silentTicks >= 15   // 1.5 s pause
+                let nobodySpoke    = !speechStarted && ticks >= 40        // 4 s of nothing
+                let maxLength      = ticks >= 120                         // 12 s cap
+                if endAfterSpeech || nobodySpoke || maxLength {
+                    self.finishListening()
+                    return
                 }
             }
-            // If hasSpeechStarted is false, ignore silence entirely
         }
     }
 
-    private func stopListeningAndTranscribe() {
-        guard isListening else { return }
-        levelTimer?.invalidate()
-        levelTimer = nil
+    /// Stop recording and transcribe what we have.
+    func finishListening() {
+        guard state == .recording else { return }
+        levelTask?.cancel()
+        levelTask = nil
         audioRecorder?.stop()
         audioRecorder = nil
-        isListening = false
-        print("⏹ Stopped recording, sending to Whisper...")
+        state = .transcribing
 
-        guard let url = recordingURL else { return }
+        guard let url = recordingURL else { return failTranscription() }
+        print("⏹ Recording stopped, transcribing...")
 
-        Task {
-            if let text = await whisper.transcribe(audioURL: url) {
-                print("✅ Whisper: \(text)")
-                DispatchQueue.main.async { self.onResult?(text) }
-            } else {
-                print("❌ Whisper failed")
-                DispatchQueue.main.async { self.startWakeWordDetection() }
-            }
-            // Clean up temp file
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let text = await self.transcriber.transcribe(audioURL: url)
             try? FileManager.default.removeItem(at: url)
+            guard self.state == .transcribing else { return }   // cancelled meanwhile
+
+            let cleaned = (text ?? "")
+                .replacingOccurrences(of: #"(?i)^\s*(hey\s+)?jarvis[,.!]?\s*"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if cleaned.isEmpty {
+                self.failTranscription()
+            } else {
+                self.state = .busy
+                self.onResult?(cleaned)
+            }
         }
     }
 
-    func stopListening() {
-        levelTimer?.invalidate()
-        levelTimer = nil
-        silenceTimer?.invalidate()
-        silenceTimer = nil
+    private func failTranscription() {
+        print("❌ Nothing transcribed")
+        state = .idle
+        onDidStopListening?()
+        onNothingHeard?()
+        startWakeWordDetection()
+    }
+
+    /// Abort recording without transcribing (Escape key).
+    func cancelListening() {
+        guard state == .recording || state == .transcribing else { return }
+        levelTask?.cancel()
+        levelTask = nil
         audioRecorder?.stop()
         audioRecorder = nil
-        isListening = false
-        print("⏹ Stopped listening")
+        if let url = recordingURL { try? FileManager.default.removeItem(at: url) }
+        state = .idle
+        onDidStopListening?()
+        startWakeWordDetection()
     }
 
     // MARK: - Teardown

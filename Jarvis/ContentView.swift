@@ -3,43 +3,62 @@
 //  Jarvis
 //
 
-//
-//  ContentView.swift
-//  Jarvis
-//
-
 import SwiftUI
-import WebKit
+import AppKit
+
+private enum Theme {
+    static let background = Color(red: 0.02, green: 0.05, blue: 0.08)
+    static let accent     = Color(red: 0, green: 0.78, blue: 1)        // ~10:1 contrast on background
+    static let claude     = Color(red: 1, green: 0.62, blue: 0.25)
+    static let danger     = Color(red: 1, green: 0.42, blue: 0.5)
+    static let text       = Color.white.opacity(0.92)
+    static let secondary  = Color.white.opacity(0.72)                  // still ≥ 4.5:1
+}
 
 struct ContentView: View {
     @EnvironmentObject var agent: JarvisAgent
     @EnvironmentObject var speech: SpeechRecognizer
+    @EnvironmentObject var permissions: PermissionManager
+    @ObservedObject private var timerManager = TimerManager.shared
+    @State private var showSettings = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var typed = ""
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         ZStack {
-            Color(red: 0.02, green: 0.05, blue: 0.08).ignoresSafeArea()
+            Theme.background.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 headerView
-                sphereView
-                statusText
-                waveformView
-                chatView
+                if let problem = speech.permissionProblem { banner(problem) }
+                if showSettings {
+                    PermissionsSettingsView(close: { showSettings = false })
+                } else {
+                    orbView
+                    if !timerManager.timers.isEmpty { timersStrip }
+                    chatView
+                    if let request = permissions.pending {
+                        permissionCard(request)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    inputBar
+                }
                 footerView
             }
         }
-        .frame(width: 320, height: 520)
-        .onAppear {
-            speech.onResult = { text in
-                let cleaned = text
-                    .trimmingCharacters(in: .whitespaces)
-                    .replacingOccurrences(
-                        of: #"(?i)^jarvis[,.]?\s*"#,
-                        with: "",
-                        options: .regularExpression
-                    )
-                guard !cleaned.isEmpty else { return }
-                Task { await agent.send(cleaned) }
+        .frame(width: 360, height: 560)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: permissions.pending?.id)
+        .onChange(of: permissions.pending?.id) { _, id in
+            if id != nil { showSettings = false }   // a question always comes to the front
+        }
+        .onChange(of: speech.state) { _, newState in
+            // Tell VoiceOver users when the mic opens/closes (they can't see the animation).
+            switch newState {
+            case .recording:    announce("Listening")
+            case .transcribing: announce("Processing")
+            default: break
             }
         }
     }
@@ -47,67 +66,150 @@ struct ContentView: View {
     // MARK: - Header
 
     private var headerView: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text("J.A.R.V.I.S")
-                .font(.system(size: 13, weight: .medium, design: .monospaced))
-                .foregroundColor(Color(red: 0, green: 0.78, blue: 1))
+                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.accent)
                 .tracking(3)
+                .accessibilityLabel("Jarvis")
+                .accessibilityAddTraits(.isHeader)
 
             Spacer()
 
-            // Agent indicator
+            // Which model answered last
             HStack(spacing: 5) {
-                Circle()
-                    .fill(agentColor(agent.activeAgent))
-                    .frame(width: 5, height: 5)
-                Text(agent.activeAgent.rawValue.uppercased())
+                Circle().fill(agentColor).frame(width: 6, height: 6)
+                Text(agent.activeModelTitle.uppercased())
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(agentColor(agent.activeAgent).opacity(0.8))
-                    .tracking(1)
+                    .foregroundColor(agentColor)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(agentColor(agent.activeAgent).opacity(0.08))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20)
-                    .stroke(agentColor(agent.activeAgent).opacity(0.2), lineWidth: 0.5)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .background(agentColor.opacity(0.1), in: Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Model: \(agent.activeModelTitle)")
+
+            iconToggle(
+                isOn: agent.speechEnabled,
+                on: "speaker.wave.2.fill", off: "speaker.slash.fill",
+                label: agent.speechEnabled ? "Spoken replies on" : "Spoken replies off",
+                hint: "Turns Jarvis's voice on or off"
+            ) { agent.speechEnabled.toggle() }
+
+            iconToggle(
+                isOn: speech.wakeWordEnabled,
+                on: "ear.fill", off: "ear.trianglebadge.exclamationmark",
+                label: speech.wakeWordEnabled ? "Wake word on" : "Wake word off",
+                hint: "When on, saying Jarvis starts listening"
+            ) { speech.wakeWordEnabled.toggle() }
+
+            iconToggle(
+                isOn: showSettings,
+                on: "lock.shield.fill", off: "lock.shield",
+                label: showSettings ? "Close permissions" : "Permissions",
+                hint: "Review what Jarvis may do on your Mac"
+            ) { showSettings.toggle() }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .overlay(
-            Rectangle()
-                .frame(height: 0.5)
-                .foregroundColor(Color(red: 0, green: 0.7, blue: 1).opacity(0.12)),
-            alignment: .bottom
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .overlay(Divider().background(Theme.accent.opacity(0.2)), alignment: .bottom)
     }
 
-    // MARK: - Particle Sphere
-
-    private var sphereView: some View {
-        ParticleSphereView(isListening: speech.isListening)
-            .frame(width: 160, height: 160)
-            .padding(.top, 8)
+    private func iconToggle(isOn: Bool, on: String, off: String, label: String, hint: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: isOn ? on : off)
+                .font(.system(size: 13))
+                .foregroundColor(isOn ? Theme.accent : Theme.secondary)
+                .frame(width: 28, height: 28)             // comfortable hit target
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityHint(hint)
     }
 
-    // MARK: - Status
-
-    private var statusText: some View {
-        Text(speech.isListening ? "LISTENING..." : agent.isThinking ? "PROCESSING..." : "READY")
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
-            .foregroundColor(Color(red: 0, green: 0.78, blue: 1).opacity(0.5))
-            .tracking(2)
-            .padding(.vertical, 4)
+    private func banner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(Theme.claude)
+            Text(text).font(.system(size: 11)).foregroundColor(Theme.text)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.claude.opacity(0.12))
+        .accessibilityElement(children: .combine)
     }
 
-    // MARK: - Waveform
+    // MARK: - Orb + status
 
-    private var waveformView: some View {
-        WaveformView(isActive: speech.isListening)
-            .frame(height: 36)
-            .padding(.horizontal, 16)
+    private var statusLabel: String {
+        if permissions.pending != nil && !speech.isListening { return "Waiting for permission" }
+        switch speech.state {
+        case .recording:    return "Listening…"
+        case .transcribing: return "Processing…"
+        default:
+            if agent.isThinking { return "Thinking…" }
+            if agent.isSpeaking { return "Speaking…" }
+            if speech.state == .wakeWord { return "Say “Jarvis”" }
+            return "Ready"
+        }
+    }
+
+    private var orbView: some View {
+        VStack(spacing: 4) {
+            ParticleSphereView(isListening: speech.isListening, animate: !reduceMotion)
+                .frame(width: 120, height: 120)
+                .accessibilityHidden(true)               // decorative
+
+            Text(statusLabel.uppercased())
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(speech.isListening ? Theme.danger : Theme.accent)
+                .tracking(2)
+                .accessibilityLabel("Status: \(statusLabel)")
+
+            WaveformView(isActive: speech.isListening && !reduceMotion)
+                .frame(height: 24)
+                .padding(.horizontal, 24)
+                .accessibilityHidden(true)
+        }
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - Timers
+
+    private var timersStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(timerManager.timers) { t in
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        HStack(spacing: 5) {
+                            Image(systemName: t.isAlarm ? "alarm" : "timer")
+                            Text(t.isAlarm ? t.endDate.formatted(date: .omitted, time: .shortened)
+                                           : TimerManager.clock(t.remaining))
+                                .monospacedDigit()
+                            if !t.label.isEmpty { Text(t.label).lineLimit(1) }
+                            Button { timerManager.cancel(t.id) } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Cancel \(t.spokenName)")
+                        }
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(Theme.accent)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().stroke(Theme.accent.opacity(0.5)))
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel(t.isAlarm
+                            ? "\(t.spokenName), at \(t.endDate.formatted(date: .omitted, time: .shortened))"
+                            : "\(t.spokenName), \(TimerManager.spoken(t.remaining)) left")
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .frame(height: 28)
     }
 
     // MARK: - Chat
@@ -115,158 +217,263 @@ struct ContentView: View {
     private var chatView: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !agent.transcript.isEmpty {
-                        chatBubble(text: agent.transcript, isUser: true)
-                            .id("user")
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if agent.messages.isEmpty {
+                        Text("Say “Jarvis”, press ⌘⇧J, or type below.")
+                            .font(.system(size: 12))
+                            .foregroundColor(Theme.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 20)
+                    }
+                    ForEach(agent.messages) { msg in
+                        chatBubble(msg).id(msg.id)
                     }
                     if agent.isThinking {
-                        thinkingBubble
-                    } else if !agent.response.isEmpty {
-                        chatBubble(text: agent.response, isUser: false)
-                            .id("jarvis")
+                        thinkingBubble.id("thinking")
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.vertical, 10)
             }
-            .frame(maxHeight: 100)
-            .onChange(of: agent.response) { _ in
-                withAnimation { proxy.scrollTo("jarvis") }
+            .frame(maxHeight: .infinity)
+            .onChange(of: agent.messages) { _, msgs in
+                guard let last = msgs.last else { return }
+                withAnimation(reduceMotion ? nil : .easeOut) { proxy.scrollTo(last.id, anchor: .bottom) }
+            }
+            .onChange(of: agent.isThinking) { _, thinking in
+                if thinking { proxy.scrollTo("thinking", anchor: .bottom) }
             }
         }
-        .overlay(
-            Rectangle()
-                .frame(height: 0.5)
-                .foregroundColor(Color(red: 0, green: 0.7, blue: 1).opacity(0.08)),
-            alignment: .top
-        )
+        .overlay(Divider().background(Theme.accent.opacity(0.15)), alignment: .top)
     }
 
     private var thinkingBubble: some View {
         HStack(spacing: 4) {
             ForEach(0..<3) { i in
                 Circle()
-                    .fill(Color(red: 0, green: 0.78, blue: 1).opacity(0.5))
-                    .frame(width: 4, height: 4)
-                    .scaleEffect(agent.isThinking ? 1.0 : 0.5)
-                    .animation(
+                    .fill(Theme.accent.opacity(0.7))
+                    .frame(width: 5, height: 5)
+                    .scaleEffect(agent.isThinking && !reduceMotion ? 1.0 : 0.6)
+                    .animation(reduceMotion ? nil :
                         .easeInOut(duration: 0.5).repeatForever().delay(Double(i) * 0.15),
-                        value: agent.isThinking
-                    )
+                        value: agent.isThinking)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.04))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(10)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement()
+        .accessibilityLabel("Jarvis is thinking")
     }
 
     @ViewBuilder
-    private func chatBubble(text: String, isUser: Bool) -> some View {
+    private func chatBubble(_ msg: ChatMessage) -> some View {
+        let isUser = msg.role == .user
+        let tint: Color = msg.role == .error ? Theme.danger : (isUser ? Theme.accent : Color.white)
         HStack {
             if isUser { Spacer(minLength: 40) }
-            Text(text)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(
-                    isUser
-                    ? Color(red: 0.63, green: 0.91, blue: 1)
-                    : Color.white.opacity(0.7)
-                )
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    isUser
-                    ? Color(red: 0, green: 0.7, blue: 1).opacity(0.15)
-                    : Color.white.opacity(0.04)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(
-                            isUser
-                            ? Color(red: 0, green: 0.7, blue: 1).opacity(0.3)
-                            : Color.white.opacity(0.08),
-                            lineWidth: 0.5
-                        )
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(msg.text)
+                    .font(.system(size: 13))
+                    .foregroundColor(isUser ? Color(red: 0.75, green: 0.94, blue: 1) : Theme.text)
+                    .textSelection(.enabled)              // copy answers
+                    .fixedSize(horizontal: false, vertical: true)
+                if let model = msg.model, !isUser {
+                    Text(model)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(Theme.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(tint.opacity(isUser ? 0.15 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.3), lineWidth: 0.5))
+            .contextMenu {
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(msg.text, forType: .string)
+                }
+                if !isUser { Button("Read aloud") { agent.speak(msg.text) } }
+            }
             if !isUser { Spacer(minLength: 40) }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityPrefix(msg) + msg.text)
+    }
+
+    private func accessibilityPrefix(_ msg: ChatMessage) -> String {
+        switch msg.role {
+        case .user:   return "You said: "
+        case .jarvis: return "Jarvis: "
+        case .error:  return "Error: "
+        }
+    }
+
+    // MARK: - Permission prompt
+
+    private func permissionCard(_ req: PermissionRequest) -> some View {
+        let tint = req.capability.isSensitive ? Theme.claude : Theme.accent
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: req.capability.icon)
+                    .font(.system(size: 16))
+                    .foregroundColor(tint)
+                    .accessibilityHidden(true)
+                Text("Allow Jarvis to \(req.capability.title.lowercased())?")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Text("Jarvis wants to \(req.detail).")
+                .font(.system(size: 12, design: req.capability == .shell ? .monospaced : .default))
+                .foregroundColor(Theme.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(6)
+            if req.capability == .shell {
+                Text("“Always” applies to this exact command only.")
+                    .font(.system(size: 10)).foregroundColor(Theme.secondary)
+            }
+
+            HStack(spacing: 8) {
+                permissionButton("Don't Allow", role: .deny, prominent: false)
+                    .keyboardShortcut(.cancelAction)
+                Spacer(minLength: 0)
+                permissionButton("Allow Once", role: .allowOnce, prominent: false)
+                permissionButton("Always Allow", role: .allowAlways, prominent: true)
+            }
+            Text("You can also say or type your answer. Change this later under Permissions.")
+                .font(.system(size: 10)).foregroundColor(Theme.secondary)
+        }
+        .padding(12)
+        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.6), lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Permission request")
+    }
+
+    private func permissionButton(_ title: String, role: PermissionDecision, prominent: Bool) -> some View {
+        Button { agent.answerPermission(role) } label: {
+            Text(title)
+                .font(.system(size: 12, weight: prominent ? .semibold : .regular))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(minHeight: 30)
+                .foregroundColor(prominent ? Theme.background : Theme.text)
+                .background(prominent ? Theme.accent : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    // MARK: - Input (typing is a first-class alternative to voice)
+
+    private var inputBar: some View {
+        HStack(spacing: 8) {
+            TextField(permissions.pending != nil ? "Type allow once, always, or no…" : "Type a message…", text: $typed)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundColor(Theme.text)
+                .focused($inputFocused)
+                .onSubmit(sendTyped)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(inputFocused ? Theme.accent : Color.white.opacity(0.15), lineWidth: 1))
+                .accessibilityLabel("Message to Jarvis")
+                .accessibilityHint("Press Return to send")
+
+            Button(action: sendTyped) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 22))
+                    .foregroundColor(typed.trimmingCharacters(in: .whitespaces).isEmpty ? Theme.secondary : Theme.accent)
+            }
+            .buttonStyle(.plain)
+            .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
+            .accessibilityLabel("Send message")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private func sendTyped() {
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        typed = ""
+        agent.submit(text, viaVoice: false)
     }
 
     // MARK: - Footer
 
+    private var isBusy: Bool { agent.isThinking || agent.isSpeaking }
+
     private var footerView: some View {
         HStack {
-            Text(speech.isListening ? "SPEAK NOW" : "CLICK OR ⌘⇧J")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(Color(red: 0, green: 0.78, blue: 1).opacity(0.4))
-                .tracking(1)
-
-            Spacer()
-
-            // Mic button
-            Button {
-                speech.isListening ? speech.stopListening() : speech.startListening()
-            } label: {
-                ZStack {
-                    Circle()
-                        .stroke(
-                            speech.isListening
-                            ? Color(red: 1, green: 0.27, blue: 0.4)
-                            : Color(red: 0, green: 0.78, blue: 1).opacity(0.4),
-                            lineWidth: 1.5
-                        )
-                        .frame(width: 40, height: 40)
-                        .overlay(
-                            Circle()
-                                .fill(
-                                    speech.isListening
-                                    ? Color(red: 1, green: 0.27, blue: 0.4).opacity(0.1)
-                                    : Color(red: 0, green: 0.78, blue: 1).opacity(0.08)
-                                )
-                        )
-
-                    Image(systemName: speech.isListening ? "stop.fill" : "mic.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(
-                            speech.isListening
-                            ? Color(red: 1, green: 0.27, blue: 0.4)
-                            : Color(red: 0, green: 0.78, blue: 1)
-                        )
-                }
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            Button("QUIT") { NSApplication.shared.terminate(nil) }
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(Color.white.opacity(0.2))
+            Button("Clear") { agent.clearConversation() }
                 .buttonStyle(.plain)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(Theme.secondary)
+                .disabled(agent.messages.isEmpty)
+                .accessibilityHint("Deletes this conversation")
+
+            Spacer()
+
+            if isBusy {
+                // Stop Jarvis talking/thinking. Escape works too.
+                roundButton(icon: "stop.fill", color: Theme.danger,
+                            label: agent.isSpeaking ? "Stop speaking" : "Cancel request") {
+                    agent.stopAndReset()
+                }
+                .keyboardShortcut(.cancelAction)
+            } else {
+                roundButton(icon: speech.isListening ? "stop.fill" : "mic.fill",
+                            color: speech.isListening ? Theme.danger : Theme.accent,
+                            label: speech.isListening ? "Stop listening" : "Start listening") {
+                    speech.toggleListening()
+                }
+                .disabled(speech.isTranscribing)
+                .accessibilityHint(speech.isListening ? "Sends what you said" : "Or press Command Shift J")
+            }
+
+            Spacer()
+
+            Button("Quit") { NSApplication.shared.terminate(nil) }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(Theme.secondary)
+                .accessibilityLabel("Quit Jarvis")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .overlay(
-            Rectangle()
-                .frame(height: 0.5)
-                .foregroundColor(Color(red: 0, green: 0.7, blue: 1).opacity(0.08)),
-            alignment: .top
-        )
+        .overlay(Divider().background(Theme.accent.opacity(0.15)), alignment: .top)
+    }
+
+    private func roundButton(icon: String, color: Color, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ZStack {
+                Circle().fill(color.opacity(0.12))
+                Circle().stroke(color, lineWidth: 1.5)
+                Image(systemName: icon).font(.system(size: 16)).foregroundColor(color)
+            }
+            .frame(width: 44, height: 44)                 // 44pt minimum target
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
     // MARK: - Helpers
 
-    private func agentColor(_ agent: AIAgent) -> Color {
-        switch agent {
-        case .gemini:  return Color(red: 0, green: 0.78, blue: 1)
-//        case .claude:  return Color(red: 1, green: 0.62, blue: 0.25)
-//        case .chatgpt: return Color(red: 0.06, green: 0.82, blue: 0.5)
-        }
+    private var agentColor: Color {
+        agent.activeAgent == .claude ? Theme.claude : Theme.accent
+    }
+
+    private func announce(_ text: String) {
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text,
+                                        .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
 }
 
@@ -274,6 +481,7 @@ struct ContentView: View {
 
 struct ParticleSphereView: View {
     var isListening: Bool
+    var animate: Bool = true
     @State private var t: Double = 0
     private let particles: [(theta: Double, phi: Double, speed: Double, offset: Double, size: Double)] = {
         (0..<180).map { _ in (
@@ -286,7 +494,7 @@ struct ParticleSphereView: View {
     }()
 
     var body: some View {
-        TimelineView(.animation) { tl in
+        TimelineView(.animation(paused: !animate)) { tl in
             Canvas { ctx, size in
                 let cx = size.width/2, cy = size.height/2
                 let R  = size.width * 0.36
@@ -354,6 +562,124 @@ struct WaveformView: View {
                         .frame(width: 3, height: h)
                         .animation(.easeInOut(duration: 0.1), value: h)
                 }
+            }
+        }
+    }
+}
+
+
+// MARK: - Permissions settings
+
+struct PermissionsSettingsView: View {
+    @EnvironmentObject var permissions: PermissionManager
+    var close: () -> Void
+    @State private var refresh = 0     // re-read macOS permission state after returning from Settings
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Permissions")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Done", action: close)
+                        .buttonStyle(.plain)
+                        .foregroundColor(Theme.accent)
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                section("What Jarvis may do",
+                        "Off = Jarvis asks every time (Allow Once / Always Allow / Don't Allow). On = allowed without asking.")
+
+                ForEach(MacCapability.allCases) { cap in
+                    Toggle(isOn: Binding(
+                        get: { permissions.alwaysAllowed.contains(cap) },
+                        set: { permissions.setAlways(cap, $0) }
+                    )) {
+                        HStack(spacing: 10) {
+                            Image(systemName: cap.icon)
+                                .frame(width: 18)
+                                .foregroundColor(cap.isSensitive ? Theme.claude : Theme.accent)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(cap.title).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                                Text(cap.explanation).font(.system(size: 10)).foregroundColor(Theme.secondary)
+                            }
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(cap == .shell)            // shell is always per-command
+                    .accessibilityLabel("Always allow: \(cap.title)")
+                    .accessibilityHint(cap.explanation)
+                }
+
+                if !permissions.alwaysAllowedCommands.isEmpty {
+                    section("Always-allowed commands", nil)
+                    ForEach(Array(permissions.alwaysAllowedCommands).sorted(), id: \.self) { cmd in
+                        HStack {
+                            Text(cmd).font(.system(size: 11, design: .monospaced)).foregroundColor(Theme.text).lineLimit(2)
+                            Spacer()
+                            Button("Remove") { permissions.revokeCommand(cmd) }
+                                .buttonStyle(.plain).font(.system(size: 11)).foregroundColor(Theme.danger)
+                                .accessibilityLabel("Remove always-allowed command \(cmd)")
+                        }
+                    }
+                }
+
+                Button("Reset all to “Ask every time”") { permissions.revokeAll() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.danger)
+
+                Divider().background(Theme.accent.opacity(0.2))
+
+                section("macOS permissions",
+                        "Set by macOS, not Jarvis. Click to show Apple's prompt or open the right System Settings page.")
+
+                ForEach(SystemAccess.allCases) { access in
+                    let granted = refresh >= 0 ? access.isGranted : nil
+                    HStack(spacing: 10) {
+                        Image(systemName: granted == true ? "checkmark.circle.fill" : granted == false ? "xmark.circle" : "questionmark.circle")
+                            .foregroundColor(granted == true ? .green : granted == false ? Theme.danger : Theme.secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(access.title).font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                            Text(access.why).font(.system(size: 10)).foregroundColor(Theme.secondary)
+                        }
+                        Spacer()
+                        Button(granted == true ? "Open" : "Grant") { access.request() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Theme.accent)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(access.title): \(granted == true ? "granted" : granted == false ? "not granted" : "status unknown"). \(access.why)")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { access.request() }
+                }
+            }
+            .padding(16)
+        }
+        .frame(maxHeight: .infinity)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh += 1
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ title: String, _ subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(Theme.accent)
+                .tracking(1)
+                .accessibilityAddTraits(.isHeader)
+            if let subtitle {
+                Text(subtitle).font(.system(size: 10)).foregroundColor(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
