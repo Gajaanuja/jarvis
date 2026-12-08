@@ -5,5 +5,11 @@
 	<!-- Hardened Runtime blocks AppleScript / Apple Events to other apps without this. -->
 	<key>com.apple.security.automation.apple-events</key>
 	<true/>
+	<!-- Microphone (voice commands / wake word). Without it the archived app can't hear anything. -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<!-- EventKit (reminders) under Hardened Runtime. -->
+	<key>com.apple.security.personal-information.calendars</key>
+	<true/>
 </dict>
 </plist>
