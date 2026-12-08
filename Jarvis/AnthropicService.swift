@@ -30,8 +30,8 @@ class AnthropicService {
     init(apiKey: String) {
         self.apiKey = apiKey
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest  = 30
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForRequest  = 60    // long, detailed chat answers take a while
+        config.timeoutIntervalForResource = 120
         session = URLSession(configuration: config)
     }
 
@@ -39,7 +39,8 @@ class AnthropicService {
         messages: [[String: Any]],
         tools: [[String: Any]] = [],
         model: String = Config.claudeModel1,
-        system: String = "You are Jarvis, a concise AI assistant."
+        system: String = "You are Jarvis, a concise AI assistant.",
+        maxTokens: Int = 1024
     ) async throws -> AnthropicTurn {
         // Fast-fail if API key is not configured or placeholder
         guard !apiKey.isEmpty, apiKey != "YOUR_ANTHROPIC_KEY" else {
@@ -58,7 +59,7 @@ class AnthropicService {
 
         var body: [String: Any] = [
             "model":      model,
-            "max_tokens": 1024,
+            "max_tokens": maxTokens,
             "system":     system,
             "messages":   messages
         ]

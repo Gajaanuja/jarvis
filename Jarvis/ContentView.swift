@@ -272,11 +272,17 @@ struct ContentView: View {
         HStack {
             if isUser { Spacer(minLength: 40) }
             VStack(alignment: .leading, spacing: 3) {
-                Text(msg.text)
-                    .font(.system(size: 13))
-                    .foregroundColor(isUser ? Color(red: 0.75, green: 0.94, blue: 1) : Theme.text)
-                    .textSelection(.enabled)              // copy answers
-                    .fixedSize(horizontal: false, vertical: true)
+                if msg.role == .jarvis {
+                    MarkdownView(text: msg.text, fontSize: 13, color: Theme.text)
+                        .textSelection(.enabled)          // copy answers
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(msg.text)
+                        .font(.system(size: 13))
+                        .foregroundColor(isUser ? Color(red: 0.75, green: 0.94, blue: 1) : Theme.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let model = msg.model, !isUser {
                     Text(model)
                         .font(.system(size: 9, design: .monospaced))
@@ -682,5 +688,202 @@ struct PermissionsSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+struct MarkdownView: View {
+    let text: String
+    var fontSize: CGFloat = 13
+    var color: Color = .primary
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case paragraph(String)
+        case bullet(indent: Int, text: String)
+        case numbered(indent: Int, number: String, text: String)
+        case quote(String)
+        case code(language: String, code: String)
+        case table([String])
+        case divider
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(Self.parse(text).enumerated()), id: \.offset) { _, block in
+                view(for: block)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func view(for block: Block) -> some View {
+        switch block {
+        case .heading(let level, let t):
+            inline(t)
+                .font(.system(size: fontSize + (level == 1 ? 5 : level == 2 ? 3 : 1), weight: .bold))
+                .padding(.top, 4)
+        case .paragraph(let t):
+            inline(t).font(.system(size: fontSize))
+        case .bullet(let indent, let t):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(indent == 0 ? "•" : "◦").font(.system(size: fontSize))
+                inline(t).font(.system(size: fontSize))
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+        case .numbered(let indent, let n, let t):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(n + ".").font(.system(size: fontSize).monospacedDigit())
+                inline(t).font(.system(size: fontSize))
+            }
+            .padding(.leading, CGFloat(indent) * 14)
+        case .quote(let t):
+            HStack(spacing: 8) {
+                Rectangle().fill(color.opacity(0.35)).frame(width: 3)
+                inline(t).font(.system(size: fontSize)).opacity(0.85)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        case .code(let lang, let code):
+            CodeBlock(language: lang, code: code, fontSize: fontSize - 1)
+        case .table(let rows):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(rows.joined(separator: "\n"))
+                    .font(.system(size: fontSize - 1, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+        case .divider:
+            Divider().padding(.vertical, 2)
+        }
+    }
+
+    /// Inline markdown: **bold**, *italic*, `code`, [links](…).
+    private func inline(_ s: String) -> Text {
+        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let attr = try? AttributedString(markdown: s, options: opts) {
+            return Text(attr).foregroundColor(color)
+        }
+        return Text(s).foregroundColor(color)
+    }
+
+    // MARK: - Parsing
+
+    private static func parse(_ text: String) -> [Block] {
+        var blocks: [Block] = []
+        var paragraph: [String] = []
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")[...]
+
+        func flush() {
+            if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))) }
+            paragraph = []
+        }
+
+        while let raw = lines.popFirst() {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            let indent = (raw.prefix(while: { $0 == " " || $0 == "\t" }).count) / 2
+
+            // Fenced code block
+            if line.hasPrefix("```") {
+                flush()
+                let lang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                var code: [String] = []
+                while let l = lines.popFirst() {
+                    if l.trimmingCharacters(in: .whitespaces).hasPrefix("```") { break }
+                    code.append(l)
+                }
+                blocks.append(.code(language: lang, code: code.joined(separator: "\n")))
+                continue
+            }
+            if line.isEmpty { flush(); continue }
+
+            // Table: consecutive lines starting with "|" (separator row dropped)
+            if line.hasPrefix("|") {
+                flush()
+                var rows = [line]
+                while let next = lines.first, next.trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+                    rows.append(next.trimmingCharacters(in: .whitespaces)); lines.removeFirst()
+                }
+                let body = rows.filter { !$0.allSatisfy { "|-: ".contains($0) } }
+                blocks.append(.table(Self.alignTable(body)))
+                continue
+            }
+            if line == "---" || line == "***" || line == "___" { flush(); blocks.append(.divider); continue }
+
+            if let m = line.firstMatch(of: /^(#{1,6})\s+(.*)$/) {
+                flush(); blocks.append(.heading(level: m.1.count, text: String(m.2))); continue
+            }
+            if let m = line.firstMatch(of: /^[-*•+]\s+(.*)$/) {
+                flush(); blocks.append(.bullet(indent: indent, text: String(m.1))); continue
+            }
+            if let m = line.firstMatch(of: /^(\d+)[.)]\s+(.*)$/) {
+                flush(); blocks.append(.numbered(indent: indent, number: String(m.1), text: String(m.2))); continue
+            }
+            if let m = line.firstMatch(of: /^>\s?(.*)$/) {
+                flush(); blocks.append(.quote(String(m.1))); continue
+            }
+            paragraph.append(line)
+        }
+        flush()
+        return blocks
+    }
+
+    /// Pads table cells so columns line up in a monospaced font.
+    private static func alignTable(_ rows: [String]) -> [String] {
+        let cells = rows.map { row -> [String] in
+            var r = row.trimmingCharacters(in: .whitespaces)
+            if r.hasPrefix("|") { r.removeFirst() }
+            if r.hasSuffix("|") { r.removeLast() }
+            return r.components(separatedBy: "|").map {
+                $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "**", with: "")
+            }
+        }
+        let cols = cells.map(\.count).max() ?? 0
+        let widths = (0..<cols).map { c in cells.map { c < $0.count ? $0[c].count : 0 }.max() ?? 0 }
+        return cells.map { row in
+            (0..<cols).map { c in
+                let cell = c < row.count ? row[c] : ""
+                return cell.padding(toLength: widths[c], withPad: " ", startingAt: 0)
+            }.joined(separator: "  │  ")
+        }
+    }
+}
+
+/// A code block with its language label and a Copy button, like web chat apps.
+private struct CodeBlock: View {
+    let language: String
+    let code: String
+    let fontSize: CGFloat
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(copied ? "Copied" : "Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .accessibilityLabel("Copy code")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.06))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: fontSize, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(8)
+            }
+        }
+        .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.1), lineWidth: 0.5))
     }
 }

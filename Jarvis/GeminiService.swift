@@ -44,8 +44,9 @@ class GeminiService {
     init(apiKey: String) {
         self.apiKey = apiKey
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest  = 20   // a voice assistant must never hang for a minute
-        config.timeoutIntervalForResource = 40
+        // Per-request timeouts are set in generate(): short for voice, long for typed chat.
+        config.timeoutIntervalForRequest  = 90
+        config.timeoutIntervalForResource = 120
         session = URLSession(configuration: config)
     }
 
@@ -69,7 +70,8 @@ class GeminiService {
         contents: [[String: Any]],
         system: String? = nil,
         tools: [[String: Any]] = [],
-        model: GeminiModel
+        model: GeminiModel,
+        fast: Bool = true
     ) async throws -> GeminiTurn {
         guard !apiKey.isEmpty, !apiKey.hasPrefix("YOUR_") else {
             throw AIQuotaError.invalidKey(model: model.rawValue, message: "Gemini API key is not configured in Config.swift")
@@ -97,11 +99,17 @@ class GeminiService {
         if !tools.isEmpty {
             body["tools"] = [["function_declarations": tools]]
         }
-        // Voice needs fast answers: keep thinking light. (3.x uses thinkingLevel, 2.5 uses thinkingBudget.)
-        let thinking: [String: Any] = model.rawValue.hasPrefix("gemini-2.5")
-            ? ["thinkingBudget": 512]
-            : ["thinkingLevel": "low"]
-        body["generationConfig"] = ["thinkingConfig": thinking]
+        if fast {
+            // Voice needs fast answers: keep thinking light. (3.x uses thinkingLevel, 2.5 uses thinkingBudget.)
+            let thinking: [String: Any] = model.rawValue.hasPrefix("gemini-2.5")
+                ? ["thinkingBudget": 512]
+                : ["thinkingLevel": "low"]
+            body["generationConfig"] = ["thinkingConfig": thinking]
+            req.timeoutInterval = 20       // a voice assistant must never hang
+        } else {
+            // Typed chat: let the model think as much as it needs, like the web app does.
+            req.timeoutInterval = 90
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let data: Data
