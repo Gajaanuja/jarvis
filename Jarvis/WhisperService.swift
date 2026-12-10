@@ -19,8 +19,10 @@ class WhisperService {
     }()
 
     private let prompt = """
-        Transcribe this audio exactly as spoken. Preserve song names, movie names and artist names \
-        (including Tamil and Hindi words) exactly as heard. If there is no intelligible speech, return \
+        Transcribe this audio exactly as spoken, in the language it was spoken in. Do not translate. \
+        Write each language in its own script: Tamil in Tamil script (தமிழ்), Hindi in Devanagari, \
+        English in Latin letters; keep mixed Tamil–English speech mixed, as spoken. Preserve song names, \
+        movie names and artist names exactly as heard. If there is no intelligible speech, return \
         an empty response. Return only the transcription, nothing else.
         """
 

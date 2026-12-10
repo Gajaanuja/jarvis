@@ -126,6 +126,63 @@ enum AppModel: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Question complexity (smart model routing)
+
+/// How demanding a request is. Decides which models are tried first, so light questions
+/// never wake a heavy model and hard ones don't get a shallow answer.
+enum QueryComplexity: Int, Comparable, CustomStringConvertible {
+    case simple = 0     // greetings, quick commands, one-line facts
+    case standard = 1   // normal questions
+    case complex = 2    // explanations, code, analysis, multi-step research
+
+    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    var description: String { ["simple", "standard", "complex"][rawValue] }
+
+    /// Classifies locally (no API call, instant).
+    /// - Parameters:
+    ///   - typed: typed in the chat window (people type harder questions than they speak).
+    ///   - previous: complexity of the last request, used for short follow-ups ("why?", "go on").
+    static func classify(_ input: String, typed: Bool, previous: QueryComplexity? = nil) -> QueryComplexity {
+        let text = input.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = text.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
+        let wordSet = Set(words)
+        let has = { (phrases: [String]) in phrases.contains { p in p.contains(" ") ? text.contains(p) : wordSet.contains(p) } }
+
+        // Short follow-up to an earlier answer: keep the same tier as the conversation.
+        let followUps = ["why", "how come", "elaborate", "explain more", "more detail", "go on", "continue",
+                         "tell me more", "expand", "what about", "and then", "example", "examples", "again"]
+        if let previous, words.count <= 8, has(followUps) {
+            return max(previous, .standard)
+        }
+
+        // --- Complex: deep reasoning, code, long-form writing, multi-step research ---
+        if text.contains("```") || words.count > 60 { return .complex }
+        let heavy = ["explain", "compare", "analyze", "analyse", "analysis", "design", "architecture", "debug",
+                     "refactor", "optimize", "optimise", "algorithm", "prove", "derive", "evaluate", "critique",
+                     "pros and cons", "step by step", "in detail", "detailed", "essay", "report", "strategy",
+                     "research", "scrape", "summarize", "summarise", "difference between", "trade-off", "tradeoff",
+                     "plan for", "write a program", "write code", "write a function", "write a script",
+                     "implement", "code for", "swift", "python", "javascript", "sql", "kotlin", "java",
+                     "error", "bug", "crash", "exception", "conferences", "deadlines"]
+        let heavyHits = heavy.filter { p in p.contains(" ") ? text.contains(p) : wordSet.contains(p) }.count
+        if heavyHits >= 2 || (heavyHits == 1 && (typed || words.count > 12)) { return .complex }
+
+        // --- Simple: greetings, small talk, device commands, one-liners ---
+        let greetings = ["hi", "hello", "hey", "thanks", "thank you", "good morning", "good night",
+                         "good evening", "how are you", "what's up", "bye", "ok", "okay", "cool", "nice"]
+        let commands = ["timer", "alarm", "remind", "reminder", "volume", "mute", "unmute", "play", "pause",
+                        "stop", "skip", "next song", "open", "quit", "close", "launch", "lock", "sleep",
+                        "dark mode", "light mode", "screenshot", "weather", "time", "date", "battery",
+                        "news", "headlines", "clipboard", "cancel"]
+        if words.count <= 4 && has(greetings) { return .simple }
+        if words.count <= 14 && has(commands) { return .simple }
+        if heavyHits == 1 { return .standard }   // e.g. a short spoken "explain …": real thinking, but keep it quick
+        if words.count <= 6 { return .simple }
+
+        return .standard
+    }
+}
+
 // MARK: - Model Manager (Automatic Switching Engine)
 
 @MainActor
@@ -163,7 +220,26 @@ class ModelManager: ObservableObject {
     /// Candidate models in strict priority order. Healthy models come first;
     /// cooled-down models are kept as a last resort so Jarvis never goes silent.
     func candidateModels() -> [AppModel] {
-        let order = AppModel.priorityOrder
+        candidateModels(for: .standard, typed: false)
+    }
+
+    /// Model order for a request of this complexity. Light models lead for light questions,
+    /// and Claude Opus (the heaviest) is only ever a last resort, never used for simple ones.
+    func candidateModels(for complexity: QueryComplexity, typed: Bool) -> [AppModel] {
+        let order: [AppModel]
+        switch complexity {
+        case .simple:
+            // Fastest and cheapest first; no Opus at all.
+            order = [.geminiLite, .geminiFlash, .geminiPro, .claude1]
+        case .standard:
+            order = [.geminiFlash, .geminiLite, .geminiPro, .claude1, .claude2]
+        case .complex where typed:
+            // Typed and hard: the strongest Gemini first (it can take ~30 s, fine for a chat answer).
+            order = [.geminiPro, .geminiFlash, .claude1, .claude2, .geminiLite]
+        case .complex:
+            // Spoken and hard: still needs a quick reply, so a capable-but-fast model leads.
+            order = [.geminiFlash, .geminiPro, .claude1, .claude2, .geminiLite]
+        }
         let available  = order.filter { !isModelRateLimited($0) }
         let cooledDown = order.filter {  isModelRateLimited($0) }
         return available + cooledDown

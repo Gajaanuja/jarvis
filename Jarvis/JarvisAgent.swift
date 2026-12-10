@@ -90,6 +90,12 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
             \(lastInputWasVoice ? Self.voiceRules : Self.chatRules)
 
+            LANGUAGE RULES:
+            - Reply in the language the user is using. If they write or speak Tamil, answer in natural, everyday Tamil written in Tamil script (தமிழ்), even if their message was in Tamil typed with English letters ("Tanglish"). The same goes for other languages: use the language's own script.
+            - Keep names, apps, brands and technical terms in their usual form (e.g. Spotify, WhatsApp, Python).
+            - If the user asks you to switch language ("speak in Tamil", "தமிழில் பேசு", "reply in English"), keep using that language until they ask otherwise.
+            - Tool arguments (file paths, search queries, reminder titles) can stay in whatever language works best for the tool.
+
             ACTION RULES:
             - Current local date and time: \(human) (\(iso.string(from: now)), time zone \(TimeZone.current.identifier)). Use it to resolve "tomorrow", "in an hour", etc. Pass reminder datetimes as ISO 8601 with the timezone offset.
             - You run on the user's Mac and can work with it: files (list, search, read, open, create, move, copy, trash), apps (open, quit, list), volume, dark mode, lock/sleep, screenshots, system info, clipboard, and Terminal commands. Use these tools directly when asked — the app itself asks the user for permission before each action, so do NOT ask "are you sure?" yourself.
@@ -316,6 +322,12 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let web = WebService()
     /// Research tools whose (long) output must never be spoken as the reply itself.
     private static let researchTools: Set<String> = ["web_search", "fetch_webpage"]
+    /// Complexity of the request being answered, and of the previous one (for follow-ups).
+    private var currentComplexity: QueryComplexity = .standard
+    private var lastComplexity: QueryComplexity = .standard
+    /// Light thinking for anything spoken or simple; full reasoning only where it pays off.
+    private var wantsFastAnswer: Bool { lastInputWasVoice || currentComplexity == .simple }
+
     /// Enough rounds for search → read pages → create several reminders.
     private let maxToolRounds = 10
 
@@ -528,13 +540,19 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     // MARK: - Automatic Model Switching (Gemini first, Claude fallback)
 
-    /// Cascades through models in priority order:
-    /// Gemini 3.5 Flash → Gemini 2.5 Flash → Gemini 3.1 Flash-Lite → Claude Sonnet → Claude Opus.
+    /// Picks the model order from the question's complexity (light models for light questions,
+    /// strong ones for hard questions), then cascades through it.
     /// Every failure moves to the next model; the failing model gets a cooldown sized to the error.
     private func sendWithAutomaticSwitching(_ input: String) async throws -> (String, AppModel) {
         var lastError: Error?
 
-        for model in modelManager.candidateModels() {
+        let typed = !lastInputWasVoice
+        currentComplexity = QueryComplexity.classify(input, typed: typed, previous: turns.isEmpty ? nil : lastComplexity)
+        lastComplexity = currentComplexity
+        let candidates = modelManager.candidateModels(for: currentComplexity, typed: typed)
+        print("🧭 [Router] \(currentComplexity) \(typed ? "typed" : "spoken") request → \(candidates.map(\.shortTitle).joined(separator: " → "))")
+
+        for model in candidates {
             try Task.checkCancellation()
             print("🚀 [Jarvis] Trying \(model.rawValue)...")
             do {
@@ -584,7 +602,7 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             let turn: GeminiTurn
             do {
                 turn = try await gemini.generate(contents: contents, system: system, tools: tools,
-                                                 model: model, fast: lastInputWasVoice)
+                                                 model: model, fast: wantsFastAnswer)
             } catch {
                 // A tool already ran (e.g. music started). Don't let the cascade run it a second time.
                 if !toolResults.isEmpty && !Task.isCancelled { return toolResults.joined(separator: ". ") }
@@ -626,7 +644,7 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             let turn: AnthropicTurn
             do {
                 turn = try await anthropic.chat(messages: messages, tools: tools, model: model.modelID, system: system,
-                                                maxTokens: lastInputWasVoice ? 1024 : 8192)
+                                                maxTokens: wantsFastAnswer ? 1024 : 8192)
             } catch {
                 if !toolResults.isEmpty && !Task.isCancelled { return toolResults.joined(separator: ". ") }
                 throw error
@@ -1284,14 +1302,30 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         speechRecognizer?.beginBusy()               // mic stays closed while we talk
 
         let u = AVSpeechUtterance(string: spoken)
-        u.voice = AVSpeechSynthesisVoice(identifier: "com.apple.voice.premium.en-GB.Daniel")
-               ?? AVSpeechSynthesisVoice(identifier: "com.apple.voice.enhanced.en-GB.Daniel")
-               ?? AVSpeechSynthesisVoice(language: "en-GB")
-        u.rate            = AVSpeechUtteranceDefaultSpeechRate
-        u.pitchMultiplier = 0.95
-        u.volume          = 0.95
-        // Respect the user's System Settings → Accessibility → Spoken Content voice & rate, if set.
-        u.prefersAssistiveTechnologySettings = true
+        let language = Self.dominantLanguage(of: spoken)
+        if language == "en" {
+            u.voice = AVSpeechSynthesisVoice(identifier: "com.apple.voice.premium.en-GB.Daniel")
+                   ?? AVSpeechSynthesisVoice(identifier: "com.apple.voice.enhanced.en-GB.Daniel")
+                   ?? AVSpeechSynthesisVoice(language: "en-GB")
+            u.pitchMultiplier = 0.95
+            // Respect the user's System Settings → Accessibility → Spoken Content voice & rate, if set.
+            u.prefersAssistiveTechnologySettings = true
+        } else if let voice = Self.bestVoice(for: language) {
+            u.voice = voice          // e.g. Tamil reply → Tamil voice (the system voice would be English)
+        } else {
+            // No voice installed for this language: an English voice can't read it. Say how to fix it.
+            let name = Locale.current.localizedString(forLanguageCode: language) ?? language
+            if !missingVoiceWarned.contains(language) {
+                missingVoiceWarned.insert(language)
+                messages.append(ChatMessage(role: .error, text:
+                    "I can't speak \(name) aloud yet because no \(name) voice is installed. Open System Settings → Accessibility → Spoken Content → System voice → Manage Voices…, then download a \(name) voice. The reply is in the chat window."))
+            }
+            listenAfterSpeaking = false
+            finishTurn()
+            return
+        }
+        u.rate   = AVSpeechUtteranceDefaultSpeechRate
+        u.volume = 0.95
 
         currentUtteranceID = ObjectIdentifier(u)
         isSpeaking = true
@@ -1348,6 +1382,38 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         )
     }
 
+    /// Languages we've already told the user they need to download a voice for.
+    private var missingVoiceWarned: Set<String> = []
+
+    /// Script-based language of a reply: "ta" for Tamil, etc.; "en" for Latin text.
+    /// Picks a non-Latin language when its script makes up a fair share of the letters.
+    static func dominantLanguage(of text: String) -> String {
+        let scripts: [(lang: String, range: ClosedRange<UInt32>)] = [
+            ("ta", 0x0B80...0x0BFF), ("hi", 0x0900...0x097F), ("ml", 0x0D00...0x0D7F),
+            ("te", 0x0C00...0x0C7F), ("kn", 0x0C80...0x0CFF), ("si", 0x0D80...0x0DFF)
+        ]
+        var counts: [String: Int] = [:]
+        var letters = 0
+        for s in text.unicodeScalars where s.properties.isAlphabetic {
+            letters += 1
+            if let hit = scripts.first(where: { $0.range.contains(s.value) }) { counts[hit.lang, default: 0] += 1 }
+        }
+        guard letters > 0, let top = counts.max(by: { $0.value < $1.value }),
+              Double(top.value) / Double(letters) >= 0.3 else { return "en" }
+        return top.key
+    }
+
+    /// Highest-quality installed voice for a language ("ta" → Tamil, India first).
+    static func bestVoice(for language: String) -> AVSpeechSynthesisVoice? {
+        AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix(language) }
+            .sorted { a, b in
+                if a.quality != b.quality { return a.quality.rawValue > b.quality.rawValue }
+                return a.language.hasSuffix("-IN") && !b.language.hasSuffix("-IN")
+            }
+            .first
+    }
+
     /// The first one or two sentences of the first prose paragraph (skipping headings and code).
     static func spokenLead(of text: String) -> String {
         let withoutCode = text.replacingOccurrences(of: #"```[\s\S]*?```"#, with: "\n\n", options: .regularExpression)
@@ -1363,7 +1429,9 @@ class JarvisAgent: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         let lead = sentences.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         let isLonger = paragraphs.count > 1 || lead.count < plain.count - 5 || text.contains("```")
-        return isLonger ? lead + " The full answer is in the chat window." : plain
+        guard isLonger else { return plain }
+        // The pointer to the chat window is English; don't glue it onto a Tamil (etc.) sentence.
+        return dominantLanguage(of: lead) == "en" ? lead + " The full answer is in the chat window." : lead
     }
 
     /// Strip markdown so TTS doesn't read "asterisk asterisk".
